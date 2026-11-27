@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cloud Catcher</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 16px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #0b1020;
+    color: #e6e9f2;
+  }
+  h1 { margin: 0; font-size: 1.4rem; letter-spacing: .02em; }
+  h1 span { color: #5ab0ff; }
+  canvas {
+    display: block;
+    width: min(92vw, calc(76vh * 2 / 3), 420px);
+    aspect-ratio: 2 / 3;
+    border-radius: 14px;
+    box-shadow: 0 10px 40px rgba(0, 0, 0, .5);
+    touch-action: none;
+    cursor: pointer;
+  }
+  .hint { margin: 0; font-size: .85rem; color: #9aa3b8; text-align: center; }
+  footer { font-size: .8rem; color: #9aa3b8; }
+  code { color: #ffd84a; background: #1a2036; padding: 2px 6px; border-radius: 4px; }
+</style>
+</head>
+<body>
+  <h1>☁️ Cloud <span>Catcher</span></h1>
+  <canvas id="jeu" width="400" height="600" aria-label="Zone de jeu"></canvas>
+  <p class="hint">Attrape les gouttes, évite les éclairs · ← → ou Q / D · souris ou doigt · Espace pour jouer</p>
+  <footer>Servi par le conteneur : <code id="host">…</code></footer>
+
+<script>
+(() => {
+  "use strict";
+
+  // ---------- Canvas (taille logique 400x600, net sur écrans HiDPI) ----------
+  const W = 400, H = 600;
+  const canvas = document.getElementById("jeu");
+  const ctx = canvas.getContext("2d");
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // ---------- Meilleur score (localStorage) ----------
+  const BEST_KEY = "cloudCatcherBest";
+  const readBest = () => { try { return Number(localStorage.getItem(BEST_KEY)) || 0; } catch { return 0; } };
+  const saveBest = v => { try { localStorage.setItem(BEST_KEY, String(v)); } catch { /* ignoré */ } };
+
+  // ---------- État du jeu ----------
+  const bucket = { x: W / 2, y: H - 46, w: 74, h: 34, speed: 420, flash: 0 };
+  const keys = { left: false, right: false };
+  let pointerX = null;
+
+  let state = "ready"; // ready | playing | over
+  let score, lives, elapsed, spawnTimer, items, particles, shake, caughtSinceLife, newRecord;
+  let best = readBest();
+  let lockUntil = 0; // évite de relancer par accident juste après un game over
+
+  function reset() {
+    score = 0; lives = 3; elapsed = 0; spawnTimer = 0.6;
+    items = []; particles = []; shake = 0; caughtSinceLife = 0; newRecord = false;
+    bucket.x = W / 2; bucket.flash = 0;
+  }
+  reset();
+
+  function start() {
+    if (performance.now() < lockUntil) return;
+    reset();
+    state = "playing";
+  }
+
+  // ---------- Difficulté progressive ----------
+  const fallSpeed  = () => Math.min(150 + elapsed * 5, 430);
+  const spawnEvery = () => Math.max(1.0 - elapsed * 0.012, 0.36);
+  const boltChance = () => Math.min(0.18 + elapsed * 0.003, 0.4);
+
+  function spawn() {
+    const bolt = Math.random() < boltChance();
+    const r = bolt ? 14 : 9;
+    items.push({
+      type: bolt ? "bolt" : "drop",
+      x: r + 8 + Math.random() * (W - 2 * r - 16),
+      y: -30,
+      r,
+      vy: fallSpeed() * (0.85 + Math.random() * 0.3),
+    });
+  }
+
+  function burst(x, y, color, n) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, s = 60 + Math.random() * 140;
+      particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 80, life: 0.5, color });
+    }
+  }
+
+  function loseLife() {
+    if (state !== "playing") return;
+    lives--;
+    bucket.flash = 0.35;
+    shake = 0.25;
+    if (lives <= 0) {
+      state = "over";
+      lockUntil = performance.now() + 600;
+      if (score > best) { best = score; newRecord = true; saveBest(best); }
+    }
+  }
+
+  // ---------- Mise à jour ----------
+  function update(dt) {
+    for (const p of particles) { p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 400 * dt; }
+    particles = particles.filter(p => p.life > 0);
+    bucket.flash = Math.max(0, bucket.flash - dt);
+    shake = Math.max(0, shake - dt);
+
+    if (state !== "playing") return;
+    elapsed += dt;
+
+    // Déplacement du seau : souris/doigt ou clavier
+    if (pointerX !== null) bucket.x += (pointerX - bucket.x) * Math.min(1, dt * 18);
+    if (keys.left)  bucket.x -= bucket.speed * dt;
+    if (keys.right) bucket.x += bucket.speed * dt;
+    bucket.x = Math.max(bucket.w / 2, Math.min(W - bucket.w / 2, bucket.x));
+
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) { spawn(); spawnTimer = spawnEvery(); }
+
+    const top = bucket.y - bucket.h / 2;
+    for (const it of items) {
+      it.y += it.vy * dt;
+      const inX = Math.abs(it.x - bucket.x) < bucket.w / 2 + it.r * 0.3;
+      if (inX && it.y + it.r >= top && it.y - it.r <= top + 14) {
+        it.done = true;
+        if (it.type === "drop") {
+          score++;
+          caughtSinceLife++;
+          burst(it.x, top, "#7cc4ff", 8);
+          if (caughtSinceLife >= 20) { caughtSinceLife = 0; if (lives < 5) lives++; }
+        } else {
+          burst(it.x, top, "#ffd84a", 14);
+          loseLife();
+        }
+      } else if (it.y - it.r > H) {
+        it.done = true;
+        if (it.type === "drop") loseLife(); // goutte ratée
+      }
+    }
+    items = items.filter(it => !it.done);
+  }
+
+  // ---------- Dessin ----------
+  function cloud(x, y, s) {
+    for (const [dx, dy, r] of [[0, 0, 22], [26, 6, 18], [-26, 8, 16]]) {
+      ctx.moveTo(x + dx * s + r * s, y + dy * s);
+      ctx.arc(x + dx * s, y + dy * s, r * s, 0, Math.PI * 2);
+    }
+  }
+
+  function drawBackground() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#1b2347");
+    g.addColorStop(1, "#3a2f5e");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+    ctx.beginPath();
+    cloud(70, 40, 1); cloud(220, 22, 1.3); cloud(345, 50, 0.9);
+    ctx.fill();
+    ctx.fillStyle = "rgba(0, 0, 0, 0.25)";
+    ctx.fillRect(0, H - 22, W, 22);
+  }
+
+  function drawDrop(x, y, r) {
+    ctx.fillStyle = "#5ab0ff";
+    ctx.beginPath();
+    ctx.moveTo(x, y - r * 2.2);
+    ctx.quadraticCurveTo(x + r * 1.15, y - r * 0.7, x + r, y);
+    ctx.arc(x, y, r, 0, Math.PI);
+    ctx.quadraticCurveTo(x - r * 1.15, y - r * 0.7, x, y - r * 2.2);
+    ctx.fill();
+    ctx.fillStyle = "rgba(255, 255, 255, 0.6)";
+    ctx.beginPath();
+    ctx.arc(x - r * 0.35, y - r * 0.1, r * 0.25, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const BOLT = [[0.25, -1], [-0.45, 0.12], [-0.02, 0.12], [-0.25, 1], [0.5, -0.18], [0.06, -0.18]];
+  function drawBolt(x, y, r) {
+    ctx.save();
+    ctx.shadowColor = "#ffd84a";
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = "#ffd84a";
+    ctx.beginPath();
+    BOLT.forEach(([px, py], i) => {
+      const X = x + px * r, Y = y + py * r * 1.3;
+      if (i === 0) ctx.moveTo(X, Y); else ctx.lineTo(X, Y);
+    });
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBucket() {
+    const { x, y, w, h } = bucket;
+    const top = y - h / 2, bot = y + h / 2;
+    ctx.fillStyle = bucket.flash > 0 ? "#ff5a6e" : "#c9d3e8";
+    ctx.beginPath();
+    ctx.moveTo(x - w / 2, top);
+    ctx.lineTo(x + w / 2, top);
+    ctx.lineTo(x + w / 2 - 10, bot);
+    ctx.lineTo(x - w / 2 + 10, bot);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#8f9bb8";
+    ctx.fillRect(x - w / 2 - 3, top - 4, w + 6, 6);
+  }
+
+  function drawHud() {
+    ctx.textBaseline = "top";
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 22px system-ui, sans-serif";
+    ctx.fillText(`Score ${score}`, 14, 12);
+    ctx.fillStyle = "#9aa3b8";
+    ctx.font = "14px system-ui, sans-serif";
+    ctx.fillText(`Record ${best}`, 14, 40);
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#ff5a6e";
+    ctx.font = "20px system-ui, sans-serif";
+    ctx.fillText("♥".repeat(Math.max(lives, 0)), W - 14, 14);
+  }
+
+  function drawOverlay(title, lines) {
+    ctx.fillStyle = "rgba(8, 10, 24, 0.6)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 34px system-ui, sans-serif";
+    ctx.fillText(title, W / 2, H / 2 - 44);
+    ctx.fillStyle = "#c9d3e8";
+    ctx.font = "16px system-ui, sans-serif";
+    lines.forEach((l, i) => ctx.fillText(l, W / 2, H / 2 + 4 + i * 28));
+  }
+
+  function render() {
+    drawBackground();
+    ctx.save();
+    if (shake > 0) {
+      const k = 12 * (shake / 0.25);
+      ctx.translate((Math.random() - 0.5) * k, (Math.random() - 0.5) * k);
+    }
+    for (const it of items) {
+      if (it.type === "drop") drawDrop(it.x, it.y, it.r); else drawBolt(it.x, it.y, it.r);
+    }
+    drawBucket();
+    for (const p of particles) {
+      ctx.globalAlpha = Math.max(0, p.life / 0.5);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+    }
+    ctx.globalAlpha = 1;
+    ctx.restore();
+    drawHud();
+
+    if (state === "ready") {
+      drawOverlay("Cloud Catcher", [
+        "Attrape les gouttes 💧",
+        "Évite les éclairs ⚡",
+        "+1 vie toutes les 20 gouttes",
+        "Espace ou clic pour jouer",
+      ]);
+    } else if (state === "over") {
+      drawOverlay("Partie terminée", [
+        `Score : ${score}`,
+        newRecord ? "🏆 Nouveau record !" : `Record : ${best}`,
+        "Espace ou clic pour rejouer",
+      ]);
+    }
+  }
+
+  // ---------- Boucle principale ----------
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min((now - last) / 1000, 0.05);
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // ---------- Contrôles ----------
+  // e.code = position physique : KeyA = « Q » en AZERTY, « A » en QWERTY
+  const LEFT = ["ArrowLeft", "KeyA"], RIGHT = ["ArrowRight", "KeyD"];
+  addEventListener("keydown", e => {
+    if (LEFT.includes(e.code))       { keys.left = true;  pointerX = null; e.preventDefault(); }
+    else if (RIGHT.includes(e.code)) { keys.right = true; pointerX = null; e.preventDefault(); }
+    else if (e.code === "Space" || e.code === "Enter") {
+      e.preventDefault();
+      if (state !== "playing") start();
+    }
+  });
+  addEventListener("keyup", e => {
+    if (LEFT.includes(e.code))  keys.left = false;
+    if (RIGHT.includes(e.code)) keys.right = false;
+  });
+  addEventListener("blur", () => { keys.left = keys.right = false; });
+
+  const toGameX = e => {
+    const r = canvas.getBoundingClientRect();
+    return (e.clientX - r.left) / r.width * W;
+  };
+  canvas.addEventListener("pointermove", e => { pointerX = toGameX(e); });
+  canvas.addEventListener("pointerdown", e => {
+    pointerX = toGameX(e);
+    if (state !== "playing") start();
+  });
+
+  // ---------- Quel conteneur a servi la page ? ----------
+  const host = document.getElementById("host");
+  fetch("/info", { cache: "no-store" })
+    .then(r => (r.ok ? r.text() : Promise.reject(r.status)))
+    .then(t => { host.textContent = t.trim(); })
+    .catch(() => { host.textContent = "inconnu (pas lancé dans Docker ?)"; });
+})();
+</script>
+</body>
+</html>
